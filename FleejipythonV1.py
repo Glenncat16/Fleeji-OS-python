@@ -3,6 +3,11 @@ import sys
 import time
 import subprocess
 import webbrowser
+import json
+import hashlib
+import binascii
+import hmac
+import getpass
 import tkinter as tk
 from tkinter import ttk, filedialog
 
@@ -25,6 +30,95 @@ except ImportError:
     DND_FILES = None
 
 BaseTk = TkinterDnD.Tk if TkinterDnD else tk.Tk
+
+# Simple account system: username + password with per-account settings saved to JSON.
+ACCOUNTS_FILE = os.path.join(os.path.dirname(__file__), "accounts.json")
+
+
+def load_accounts():
+    try:
+        with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_accounts(accounts: dict):
+    try:
+        with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
+            json.dump(accounts, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _hash_password(password: str, salt: bytes | None = None):
+    if salt is None:
+        salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
+    return binascii.hexlify(salt).decode("ascii"), binascii.hexlify(dk).decode("ascii")
+
+
+def verify_password(password: str, salt_hex: str, dk_hex: str) -> bool:
+    salt = binascii.unhexlify(salt_hex)
+    expected = binascii.unhexlify(dk_hex)
+    candidate = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
+    return hmac.compare_digest(expected, candidate)
+
+
+def register_interactive() -> str:
+    accounts = load_accounts()
+    while True:
+        username = input("Choose a username: ").strip()
+        if not username:
+            print("Username cannot be empty.")
+            continue
+        if username in accounts:
+            print("That username is already taken; please try another.")
+            continue
+        password = getpass.getpass("Choose a password: ")
+        confirm = getpass.getpass("Confirm password: ")
+        if password != confirm:
+            print("Passwords do not match.")
+            continue
+        salt_hex, dk_hex = _hash_password(password)
+        accounts[username] = {
+            "salt": salt_hex,
+            "hash": dk_hex,
+            "settings": {"theme": "light", "notifications": True},
+        }
+        save_accounts(accounts)
+        print(f"Account '{username}' created and saved.")
+        return username
+
+
+def login_interactive() -> str | None:
+    accounts = load_accounts()
+    for _ in range(3):
+        username = input("Username: ").strip()
+        password = getpass.getpass("Password: ")
+        if username in accounts and verify_password(password, accounts[username]["salt"], accounts[username]["hash"]):
+            print(f"Welcome back, {username}!")
+            return username
+        print("Invalid username or password. Try again.")
+    print("Failed to login after 3 attempts.")
+    return None
+
+
+def apply_user_settings(app, username: str):
+    accounts = load_accounts()
+    user = accounts.get(username, {})
+    settings = user.get("settings", {})
+    # Apply a couple of example settings to the app if present.
+    theme = settings.get("theme")
+    if theme == "dark":
+        app.configure(bg="#150606")
+        app.theme_color = "#150606"
+    elif theme == "light":
+        app.configure(bg="#2a0808")
+        app.theme_color = "#9a0d0d"
+    # Store the logged-in username on the app for later use.
+    setattr(app, "logged_in_user", username)
+
 
 
 class FleejiOS(BaseTk):
@@ -2601,5 +2695,29 @@ class FleejiOS(BaseTk):
 
 
 if __name__ == "__main__":
+    selected_user = None
+    try:
+        if sys.stdin.isatty():
+            print("Account system: (L)ogin, (R)egister, (S)kip")
+            while True:
+                choice = input("Choose [L/R/S]: ").strip().lower()
+                if choice == "r":
+                    selected_user = register_interactive()
+                    break
+                if choice == "l":
+                    selected_user = login_interactive()
+                    break
+                if choice == "s" or choice == "":
+                    break
+                print("Please enter L, R, or S.")
+    except Exception:
+        # Non-interactive environment or input error: continue without account.
+        selected_user = None
+
     app = FleejiOS()
+    if selected_user:
+        try:
+            apply_user_settings(app, selected_user)
+        except Exception:
+            pass
     app.mainloop()
